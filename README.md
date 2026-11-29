@@ -8,10 +8,12 @@ plugins; this one only establishes identity and exposes it to the request.
 It renders a sign-in UI through a single Caddy `{{authenticate}}` template
 directive and drops allow/deny hooks around the rest of the route.
 
-> Status: the module, Caddyfile parser, `{{authenticate}}` renderer, magic-link
-> tokens, and claim checks are implemented and unit-tested. The OAuth2/OIDC
-> `/callback` exchange and signed session cookie are not yet implemented, so
-> live provider login is not wired end to end; see `BACKLOG.md`.
+> Status: the module, Caddyfile parser, `{{authenticate}}` renderer, OAuth2/OIDC
+> authorization-code callback, Google Identity Services popup callback, signed
+> state, magic-link tokens, and claim checks are implemented and unit-tested.
+> authenticate only performs the authentication handshake and hands off; it does
+> no session cookie, token, or session management (that is cguard's job); see
+> `BACKLOG.md`.
 
 ## Module IDs
 
@@ -31,11 +33,7 @@ example.com {
 
 	authenticate {
 		base_path /auth
-		cookie_name caddy_auth
-		cookie_key {$AUTH_COOKIE_KEY}
-		session_ttl 24h
 		login_css /etc/caddy/auth.css
-		denied_redirect /
 
 		claim email_domain example.com example.org
 		claim email you@example.com
@@ -95,16 +93,13 @@ example.com {
 | Directive         | Meaning                                                        |
 | ----------------- | -------------------------------------------------------------- |
 | `base_path`       | Mount point for login/callback/magic routes (default `/auth`). |
-| `cookie_name`     | Session cookie name (default `caddy_auth`).                    |
-| `cookie_key`      | Comma-separated key material (base64, hex, or 32 raw bytes).   |
-| `session_ttl`     | Session lifetime (default `24h`).                              |
+| `authenticate`    | Name of the short-lived HttpOnly OAuth state cookie (default `caddy_authenticate`). |
 | `login_css`       | URL/path to a stylesheet, a file path, or inline CSS.          |
-| `denied_redirect` | Where denied requests go by default (default `/`).            |
 | `claim`           | Global allow rule: `email_domain ...` or `email ...`.          |
 | `provider`        | A named OAuth2/OIDC provider block.                            |
 | `email`           | Magic-link email block.                                        |
-| `approved`        | Handler chain to run for authenticated requests.               |
-| `denied`          | Handler chain to run for rejected requests.                    |
+| `approved`        | Handler chain to run for a verified identity.                  |
+| `denied`          | Handler chain to run for a rejected identity.                  |
 
 ### `provider` subdirectives
 
@@ -113,7 +108,17 @@ example.com {
 named `google` defaults to GIS popup mode.
 
 `authorize_url` is the IdP's OAuth2 authorization endpoint (the URL the user is
-sent to); it is unrelated to app-level authorization.
+sent to); it is unrelated to app-level authorization. For non-GIS providers,
+`/auth/login?provider=<name>` redirects to that endpoint with a signed `state`;
+`/auth/callback` verifies the state, exchanges the code at `token_url`, loads
+`userinfo_url`, and applies claim rules.
+
+For GIS providers, the sign-in page loads the Google script and posts
+`id_token` plus `g_csrf_token` to `/auth/callback?provider=<name>`. The callback
+verifies the CSRF double-submit cookie, verifies the ID token against the
+provider JWKS (`iss`, `aud`, `exp`, signature), fails closed on missing
+`email_verified`, applies claim rules, and hands off. Each GIS provider gets its
+own `data-login_uri`, so multiple GIS providers do not collide.
 
 ### `email` subdirectives
 
@@ -143,13 +148,46 @@ newline-joined payload of `salt`, expiry, email, and a sanitized relative
 forced to a same-origin relative path; control characters are rejected to block
 header injection.
 
-## Session and claims
+## OAuth2 state
 
-On success the handler writes a session cookie and exposes request variables:
-`http.vars.auth.approved`, `.event`, `.provider`, `.subject`, `.email`, and
-`.denied_reason`. Claim rules (`email`, `email_domain`) are enforced to decide
-whether a delegatable identity is acceptable; richer app-level authorization
-belongs to other plugins.
+The authorization-code flow uses a short-lived AES-256-GCM state token sealed
+`return_to`, an expiry, and a random session id (`sid`). `/login` sets the
+`sid` in a short-lived HttpOnly `state` cookie (`authenticate`, default
+`caddy_authenticate`); `/callback` requires the cookie to match the `sid` sealed
+in the state before exchanging the code. This is the standard OAuth2 CSRF
+check, done entirely server-side with no client-side code. The callback rejects
+missing, tampered, expired, or cookie-mismatched state.
+
+`email_verified` is fail-closed: a provider that omits the claim is denied.
+
+### PKCE and ID-token verification
+
+`/login` generates a PKCE `code_verifier`, seals it (plus an OIDC `nonce`) into
+the state, and sends `code_challenge` (S256) to the IdP. `/callback` sends
+`code_verifier` at the token exchange, so an intercepted `code` is useless
+without the verifier. When the token response includes an `id_token`, it is
+verified against the provider's JWKS (`jwks_url` from discovery): signature
+(RS256/ES256), `iss`, `aud`, `exp`, and `nonce`.
+
+## Handshake, not session
+
+authenticate performs only the authentication handshake: it renders the sign-in
+UI, runs the OIDC `/callback` (exchange the auth code for a token, call
+userinfo, verify the email) or the magic-link verify, checks claims, and hands
+off. It does **no** session cookie, token, or session management, and keeps no
+database. The OIDC token is used once in-flight to verify identity and is never
+stored. The only cookie it writes is the short-lived OAuth state cookie.
+
+The handshake routes are `/login`, `/callback`, `/magic/*`, and `/logout`.
+Logout clears the handshake vars and the OAuth state cookie, then falls through
+to `next`; every other path passes straight to `next`. Gating and session
+cookies are cguard's job (`cryptocookie` / `cryptocheck`).
+
+On a verified identity it sets request variables: `http.vars.auth.approved`,
+`.event`, `.provider`, `.subject`, `.email`, `.return_to`, and
+`.denied_reason`, then runs the `approved` or `denied` handler chain. Claim
+rules (`email`, `email_domain`) decide whether a verified email is acceptable;
+richer app-level authorization belongs to other plugins.
 
 ## Layout
 
@@ -158,6 +196,8 @@ belongs to other plugins.
   `{{authenticate}}` template function.
 - `pkg/authenticateview` renders the sign-in HTML.
 - `pkg/magic` implements AES-256-GCM tokens, URL sanitization, and delivery.
+- `pkg/oauthstate` seals and opens the OAuth2 authorization-code state token.
+- `pkg/jwks` fetches provider JWKS and verifies ID-token signatures.
 - `test/unit.sh` runs `gofmt`/`go vet`/`go test` in the builder image.
 - `test/e2e.sh` runs the image built by `build.sh` against fixtures.
 

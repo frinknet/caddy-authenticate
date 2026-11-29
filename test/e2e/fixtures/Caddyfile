@@ -1,0 +1,56 @@
+{
+	admin off
+	auto_https off
+}
+
+:18080 {
+	templates
+
+	authenticate {
+		base_path /auth
+
+		provider test {
+			authorize_url http://127.0.0.1:18081/authorize
+			token_url http://127.0.0.1:18081/token
+			userinfo_url http://127.0.0.1:18081/userinfo
+			client_id test-client
+			client_secret test-secret
+			scopes openid email
+			redirect_uri http://127.0.0.1:18080/auth/callback
+		}
+
+		provider google {
+			issuer http://127.0.0.1:18081
+			client_id test-client
+			gis_popup true
+		}
+
+		provider denied {
+			authorize_url http://127.0.0.1:18081/authorize
+			token_url http://127.0.0.1:18081/token
+			userinfo_url http://127.0.0.1:18081/userinfo
+			client_id test-client
+			client_secret test-secret
+			scopes openid email
+			redirect_uri http://127.0.0.1:18080/auth/callback
+			claim email_domain denied.example
+		}
+
+		denied {
+			respond "denied" 200
+		}
+
+		}
+
+	respond "root" 200
+	respond /denied "denied" 200
+}
+
+:18081 {
+	respond /authorize "authorize" 200
+	respond /token `{"access_token":"access","token_type":"Bearer"}` 200
+	respond /userinfo `{"sub":"user-1","email":"user@example.com","email_verified":true}` 200
+	respond /.well-known/openid-configuration `{"issuer":"http://127.0.0.1:18081","jwks_uri":"http://127.0.0.1:18081/jwks"}` 200
+	respond /jwks `{"keys":[{"crv":"P-256","kid":"k1","kty":"EC","x":"HEXCWqfPpPY1gFr7to6xv2TJTfk1lsX5RrZ4jh-qy3w","y":"7TkifeU8G6M-idPniI6TSkgRr4noGYx4kARMkTLRStM"}]}` 200
+	respond "not found" 404
+}

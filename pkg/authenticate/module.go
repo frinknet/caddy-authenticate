@@ -4,12 +4,11 @@
 package authenticate
 
 import (
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -34,6 +33,7 @@ type ProviderConfig struct {
 	AuthorizeURL string              `json:"authorize_url,omitempty"`
 	TokenURL     string              `json:"token_url,omitempty"`
 	UserinfoURL  string              `json:"userinfo_url,omitempty"`
+	JWKSURL      string              `json:"jwks_url,omitempty"`
 	ClientID     string              `json:"client_id,omitempty"`
 	ClientSecret string              `json:"client_secret,omitempty"`
 	Scopes       []string            `json:"scopes,omitempty"`
@@ -44,21 +44,19 @@ type ProviderConfig struct {
 
 // Authenticate is the Caddy module that authenticates requests.
 type Authenticate struct {
-	BasePath       string                     `json:"base_path,omitempty"`
-	CookieName     string                     `json:"cookie_name,omitempty"`
-	CookieKey      string                     `json:"cookie_key,omitempty"`
-	SessionTTL     caddy.Duration             `json:"session_ttl,omitempty"`
-	LoginCSS       string                     `json:"login_css,omitempty"`
-	DeniedRedirect string                     `json:"denied_redirect,omitempty"`
-	Providers      map[string]*ProviderConfig `json:"providers,omitempty"`
-	Email          magic.Config               `json:"email,omitempty"`
-	Claims         map[string][]string        `json:"claims,omitempty"`
+	BasePath               string                     `json:"base_path,omitempty"`
+	AuthenticateCookieName string                     `json:"authenticate,omitempty"`
+	LoginCSS               string                     `json:"login_css,omitempty"`
+	Providers              map[string]*ProviderConfig `json:"providers,omitempty"`
+	Email                  magic.Config               `json:"email,omitempty"`
+	Claims                 map[string][]string        `json:"claims,omitempty"`
 
-	ApprovedRaw []json.RawMessage `json:"approved,omitempty" caddy:"namespace=http.handlers"`
-	DeniedRaw   []json.RawMessage `json:"denied,omitempty" caddy:"namespace=http.handlers"`
+	ApprovedRaw []json.RawMessage `json:"approved,omitempty" caddy:"namespace=http.handlers inline_key=handler"`
+	DeniedRaw   []json.RawMessage `json:"denied,omitempty" caddy:"namespace=http.handlers inline_key=handler"`
 
 	approvedHandler caddyhttp.Handler
 	deniedHandler   caddyhttp.Handler
+	httpClient      *http.Client
 	keys            [][]byte
 	cssContent      string
 	cssHref         string
@@ -72,25 +70,12 @@ func (Authenticate) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
-func parseKeyMaterial(raw string) ([]byte, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, errors.New("empty key")
+// AuthenticateCookie is the name of the cookie that carries the OAuth2 state sid.
+func (a *Authenticate) AuthenticateCookie() string {
+	if a.AuthenticateCookieName != "" {
+		return a.AuthenticateCookieName
 	}
-	if b, err := base64.StdEncoding.DecodeString(raw); err == nil && len(b) == 32 {
-		return b, nil
-	}
-	if b, err := base64.RawURLEncoding.DecodeString(raw); err == nil && len(b) == 32 {
-		return b, nil
-	}
-	if b, err := hex.DecodeString(raw); err == nil && len(b) == 32 {
-		return b, nil
-	}
-	if len(raw) == 32 {
-		return []byte(raw), nil
-	}
-	sum := sha256.Sum256([]byte(raw))
-	return sum[:], nil
+	return "caddy_authenticate"
 }
 
 // Provision sets defaults and loads nested handlers.
@@ -100,26 +85,15 @@ func (a *Authenticate) Provision(ctx caddy.Context) error {
 	}
 	a.BasePath = "/" + strings.Trim(a.BasePath, "/")
 
-	if a.CookieName == "" {
-		a.CookieName = "caddy_auth"
+	if a.httpClient == nil {
+		a.httpClient = &http.Client{Timeout: 10 * time.Second}
 	}
-	if a.SessionTTL == 0 {
-		a.SessionTTL = caddy.Duration(24 * time.Hour)
-	}
-	if a.DeniedRedirect == "" {
-		a.DeniedRedirect = "/"
-	}
-	a.DeniedRedirect = magic.SanitizeRelativeURL(a.DeniedRedirect)
 
-	if a.CookieKey != "" {
-		for _, part := range strings.Split(a.CookieKey, ",") {
-			k, err := parseKeyMaterial(part)
-			if err != nil {
-				return fmt.Errorf("invalid cookie_key: %w", err)
-			}
-			a.keys = append(a.keys, k)
-		}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return fmt.Errorf("generate key: %w", err)
 	}
+	a.keys = [][]byte{key}
 
 	if a.LoginCSS != "" {
 		if strings.HasPrefix(a.LoginCSS, "http://") || strings.HasPrefix(a.LoginCSS, "https://") || strings.HasPrefix(a.LoginCSS, "/") {
@@ -141,23 +115,29 @@ func (a *Authenticate) Provision(ctx caddy.Context) error {
 	}
 
 	if len(a.ApprovedRaw) > 0 {
-		h, err := ctx.LoadModule(a, "ApprovedRaw")
-		if err != nil {
+		var sub caddyhttp.Subroute
+		if err := json.Unmarshal(a.ApprovedRaw[0], &sub); err != nil {
 			return err
 		}
-		if hh, ok := h.(caddyhttp.Handler); ok {
-			a.approvedHandler = hh
+		if err := sub.Provision(ctx); err != nil {
+			return err
 		}
+		a.approvedHandler = caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			return sub.ServeHTTP(w, r, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error { return nil }))
+		})
 	}
 
 	if len(a.DeniedRaw) > 0 {
-		h, err := ctx.LoadModule(a, "DeniedRaw")
-		if err != nil {
+		var sub caddyhttp.Subroute
+		if err := json.Unmarshal(a.DeniedRaw[0], &sub); err != nil {
 			return err
 		}
-		if hh, ok := h.(caddyhttp.Handler); ok {
-			a.deniedHandler = hh
+		if err := sub.Provision(ctx); err != nil {
+			return err
 		}
+		a.deniedHandler = caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			return sub.ServeHTTP(w, r, caddyhttp.HandlerFunc(func(http.ResponseWriter, *http.Request) error { return nil }))
+		})
 	}
 
 	RegisterInstance("", a)
@@ -167,9 +147,6 @@ func (a *Authenticate) Provision(ctx caddy.Context) error {
 
 // Validate checks required configuration.
 func (a *Authenticate) Validate() error {
-	if len(a.keys) == 0 {
-		return errors.New("authenticate requires cookie_key")
-	}
 	if a.Email.Enabled {
 		if strings.TrimSpace(a.Email.From) == "" {
 			return errors.New("email.from is required when email is enabled")

@@ -1,0 +1,17 @@
+{
+	admin off
+	auto_https off
+}
+
+:18080 {
+	authenticate {
+		approved {
+			respond "ok" 200
+			header X-Test 1
+		}
+		denied {
+			respond "no" 200
+		}
+	}
+	respond "root" 200
+}

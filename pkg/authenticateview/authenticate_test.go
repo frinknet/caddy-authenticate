@@ -11,7 +11,7 @@ func baseView() View {
 		CallbackURL: "https://example.com/auth/callback",
 		ReturnTo:    "/dashboard",
 		Providers: []Provider{
-			{Name: "google", Label: "Google", ClientID: "gid", IsGoogleGIS: true},
+			{Name: "google", Label: "Google", ClientID: "gid", CallbackURL: "https://example.com/auth/callback?provider=google&return_to=%2Fdashboard", IsGoogleGIS: true},
 			{Name: "github", Label: "Github"},
 		},
 	}
@@ -28,6 +28,9 @@ func TestRenderContainsProviderButtons(t *testing.T) {
 	}
 	if !strings.Contains(s, "data-client_id=\"gid\"") {
 		t.Error("missing GIS client id")
+	}
+	if !strings.Contains(s, "data-login_uri=\"https://example.com/auth/callback?provider=google&amp;return_to=%2Fdashboard\"") {
+		t.Error("missing GIS provider callback URL")
 	}
 	if !strings.Contains(s, "Continue with Github") {
 		t.Error("missing github label")

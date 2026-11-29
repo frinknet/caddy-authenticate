@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
@@ -41,35 +40,16 @@ func (a *Authenticate) UnmarshalCaddyfile(h httpcaddyfile.Helper) error {
 				return d.ArgErr()
 			}
 			a.BasePath = d.Val()
-		case "cookie_name":
+		case "authenticate":
 			if !d.NextArg() {
 				return d.ArgErr()
 			}
-			a.CookieName = d.Val()
-		case "cookie_key":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			a.CookieKey = d.Val()
-		case "session_ttl":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			dur, err := caddy.ParseDuration(d.Val())
-			if err != nil {
-				return d.Errf("invalid session_ttl: %v", err)
-			}
-			a.SessionTTL = caddy.Duration(dur)
+			a.AuthenticateCookieName = d.Val()
 		case "login_css":
 			if !d.NextArg() {
 				return d.ArgErr()
 			}
 			a.LoginCSS = d.Val()
-		case "denied_redirect":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			a.DeniedRedirect = d.Val()
 		case "claim":
 			args := d.RemainingArgs()
 			if len(args) < 2 {
@@ -90,22 +70,53 @@ func (a *Authenticate) UnmarshalCaddyfile(h httpcaddyfile.Helper) error {
 				return err
 			}
 		case "approved":
-			subroute, err := httpcaddyfile.ParseSegmentAsSubroute(h)
+			raw, err := parseHandlerBlock(h)
 			if err != nil {
 				return err
 			}
-			a.ApprovedRaw = []json.RawMessage{caddyconfig.JSON(subroute, nil)}
+			a.ApprovedRaw = raw
 		case "denied":
-			subroute, err := httpcaddyfile.ParseSegmentAsSubroute(h)
+			raw, err := parseHandlerBlock(h)
 			if err != nil {
 				return err
 			}
-			a.DeniedRaw = []json.RawMessage{caddyconfig.JSON(subroute, nil)}
+			a.DeniedRaw = raw
 		default:
 			return d.Errf("unknown subdirective %q in authenticate", d.Val())
 		}
 	}
 	return nil
+}
+
+func parseHandlerBlock(h httpcaddyfile.Helper) ([]json.RawMessage, error) {
+	d := h.Dispenser
+	seg := d.NextSegment()
+	open, close := -1, -1
+	for i, tok := range seg {
+		if tok.Text == "{" && open == -1 {
+			open = i
+		}
+		if tok.Text == "}" {
+			close = i
+		}
+	}
+	if open == -1 || close == -1 || close < open {
+		return nil, fmt.Errorf("invalid handler block")
+	}
+
+	first := seg[0]
+	synthetic := caddyfile.Segment{
+		{Text: "route", Line: first.Line, File: first.File},
+		{Text: "{", Line: first.Line, File: first.File},
+	}
+	synthetic = append(synthetic, seg[open+1:close]...)
+	synthetic = append(synthetic, caddyfile.Token{Text: "}", Line: seg[close].Line, File: seg[close].File})
+
+	subroute, err := httpcaddyfile.ParseSegmentAsSubroute(h.WithDispenser(caddyfile.NewDispenser(synthetic)))
+	if err != nil {
+		return nil, err
+	}
+	return []json.RawMessage{caddyconfig.JSONModuleObject(subroute, "handler", "subroute", nil)}, nil
 }
 
 func parseProviderBlock(d *caddyfile.Dispenser) (*ProviderConfig, error) {

@@ -25,45 +25,29 @@ func (a *Authenticate) ServeHTTP(w http.ResponseWriter, r *http.Request, next ca
 	switch r.URL.Path {
 	case a.BasePath + "/login":
 		return a.handleLogin(w, r)
+	case a.BasePath + "/callback":
+		return a.handleCallback(w, r, next, repl)
 	case a.BasePath + "/magic/start":
 		return a.handleMagicStart(w, r)
 	case a.BasePath + "/magic/verify":
 		return a.handleMagicVerify(w, r, next, repl)
 	case a.BasePath + "/logout":
-		http.SetCookie(w, &http.Cookie{
-			Name:     a.CookieName,
-			Value:    "",
-			Path:     "/",
-			MaxAge:   -1,
-			HttpOnly: true,
-			Secure:   true,
-			SameSite: http.SameSiteLaxMode,
-		})
 		if repl != nil {
 			repl.Set("http.vars.auth.approved", "false")
 			repl.Set("http.vars.auth.event", "logout")
 		}
-		http.Redirect(w, r, "/", http.StatusFound)
-		return nil
+		a.clearTmpCookie(w, r)
+		return next.ServeHTTP(w, r)
 	}
 
-	sessionEmail, sessionProvider, sessionSubject, ok := a.readSessionCookie(r)
-	if !ok {
-		returnTo := magic.SanitizeRelativeURL(r.URL.RequestURI())
-		loginURL := fmt.Sprintf("%s/login?return_to=%s", a.BasePath, url.QueryEscape(returnTo))
-		http.Redirect(w, r, loginURL, http.StatusFound)
-		return nil
-	}
-
-	if !a.claimsAllowed(sessionProvider, sessionEmail) {
-		return a.handleDenied(w, r, next, repl, "missing_claim")
-	}
-
-	return a.handleApproved(w, r, next, repl, sessionProvider, sessionSubject, sessionEmail, "")
+	return next.ServeHTTP(w, r)
 }
 
 func (a *Authenticate) handleLogin(w http.ResponseWriter, r *http.Request) error {
 	returnTo := magic.SanitizeRelativeURL(r.URL.Query().Get("return_to"))
+	if provider := r.URL.Query().Get("provider"); provider != "" {
+		return a.handleProviderLogin(w, r, provider, returnTo)
+	}
 	scheme := "https"
 	if r.TLS == nil {
 		scheme = "http"
@@ -73,10 +57,15 @@ func (a *Authenticate) handleLogin(w http.ResponseWriter, r *http.Request) error
 	var provs []authenticateview.Provider
 	for name, p := range a.Providers {
 		label := strings.ToUpper(name[:1]) + name[1:]
+		providerCallback := ""
+		if p.UseGISPopup {
+			providerCallback = callbackURL + "?provider=" + url.QueryEscape(name) + "&return_to=" + url.QueryEscape(returnTo)
+		}
 		provs = append(provs, authenticateview.Provider{
 			Name:        name,
 			Label:       label,
 			ClientID:    p.ClientID,
+			CallbackURL: providerCallback,
 			IsGoogleGIS: p.UseGISPopup,
 		})
 	}
@@ -162,17 +151,10 @@ func (a *Authenticate) handleMagicVerify(w http.ResponseWriter, r *http.Request,
 	}
 
 	subject := "mailto:" + payload.Email
-	a.writeSessionCookie(w, "email", subject, payload.Email)
 	if repl != nil {
-		repl.Set("http.vars.auth.approved", "true")
-		repl.Set("http.vars.auth.event", "login")
-		repl.Set("http.vars.auth.provider", "email")
-		repl.Set("http.vars.auth.subject", subject)
-		repl.Set("http.vars.auth.email", payload.Email)
+		repl.Set("http.vars.auth.return_to", payload.ReturnTo)
 	}
-
-	http.Redirect(w, r, payload.ReturnTo, http.StatusFound)
-	return nil
+	return a.handleApproved(w, r, next, repl, "email", subject, payload.Email, "login")
 }
 
 func (a *Authenticate) handleApproved(
@@ -208,10 +190,6 @@ func (a *Authenticate) handleDenied(
 	}
 	if a.deniedHandler != nil {
 		return a.deniedHandler.ServeHTTP(w, r)
-	}
-	if r.URL.Path != a.DeniedRedirect {
-		http.Redirect(w, r, a.DeniedRedirect, http.StatusFound)
-		return nil
 	}
 	return next.ServeHTTP(w, r)
 }
@@ -258,9 +236,3 @@ func (a *Authenticate) claimsAllowed(providerName, email string) bool {
 	}
 	return true
 }
-
-func (a *Authenticate) readSessionCookie(_ *http.Request) (email, provider, subject string, ok bool) {
-	return "", "", "", false
-}
-
-func (a *Authenticate) writeSessionCookie(_ http.ResponseWriter, _, _, _ string) {}

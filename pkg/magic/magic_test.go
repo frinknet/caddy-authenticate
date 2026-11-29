@@ -1,6 +1,7 @@
 package magic
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -78,5 +79,59 @@ func TestOpenRejectsTampered(t *testing.T) {
 func TestHasControlChars(t *testing.T) {
 	if !HasControlChars("a\nb") || HasControlChars("ab") {
 		t.Fatal("HasControlChars mismatch")
+	}
+}
+
+func TestDeliverMagicEmailSpool(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{From: "noreply@example.com", SpoolDir: dir}
+	if err := DeliverMagicEmail(cfg, "user@example.com", "Subject", "<p>body</p>"); err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("spool entries = %v, err = %v", entries, err)
+	}
+	body, err := os.ReadFile(dir + "/" + entries[0].Name())
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !strings.Contains(string(body), "To: user@example.com") || !strings.Contains(string(body), "Subject: Subject") {
+		t.Fatalf("spool body missing headers: %s", body)
+	}
+}
+
+func TestDeliverMagicEmailRejectsHeaderInjection(t *testing.T) {
+	cfg := Config{From: "noreply@example.com", SpoolDir: t.TempDir()}
+	if err := DeliverMagicEmail(cfg, "user\r\n@example.com", "Subject", "body"); err == nil {
+		t.Fatal("expected header injection rejection")
+	}
+}
+
+func TestOpenMagicTokenErrors(t *testing.T) {
+	if _, err := OpenMagicToken([]byte("short"), "x"); err == nil {
+		t.Fatal("expected short key error")
+	}
+	if _, err := OpenMagicToken(testKey, "!!!"); err == nil {
+		t.Fatal("expected base64 error")
+	}
+	if _, err := OpenMagicToken(testKey, "a"); err == nil {
+		t.Fatal("expected malformed token error")
+	}
+}
+
+func TestDeliverMagicEmailSMTPFailure(t *testing.T) {
+	cfg := Config{From: "noreply@example.com", SMTPHost: "127.0.0.1:1"}
+	if err := DeliverMagicEmail(cfg, "user@example.com", "Subject", "body"); err == nil {
+		t.Fatal("expected SMTP failure")
+	}
+}
+
+func TestDeliverMagicEmailSpoolFailure(t *testing.T) {
+	f, _ := os.CreateTemp(t.TempDir(), "file")
+	f.Close()
+	cfg := Config{From: "noreply@example.com", SpoolDir: f.Name()}
+	if err := DeliverMagicEmail(cfg, "user@example.com", "Subject", "body"); err == nil {
+		t.Fatal("expected spool failure")
 	}
 }

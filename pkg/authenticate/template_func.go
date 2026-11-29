@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -110,19 +111,25 @@ func (AuthenticateFunc) CustomTemplateFunctions() template.FuncMap {
 			}
 
 			var provs []authenticateview.Provider
+			callbackURL := fmt.Sprintf("%s://%s%s/callback", scheme, host, inst.BasePath)
 			for name, p := range inst.Providers {
 				label := strings.ToUpper(name[:1]) + name[1:]
+				providerCallback := ""
+				if p.UseGISPopup {
+					providerCallback = callbackURL + "?provider=" + url.QueryEscape(name) + "&return_to=" + url.QueryEscape(returnTo)
+				}
 				provs = append(provs, authenticateview.Provider{
 					Name:        name,
 					Label:       label,
 					ClientID:    p.ClientID,
+					CallbackURL: providerCallback,
 					IsGoogleGIS: p.UseGISPopup,
 				})
 			}
 
 			return authenticateview.Render(authenticateview.View{
 				BasePath:     inst.BasePath,
-				CallbackURL:  fmt.Sprintf("%s://%s%s/callback", scheme, host, inst.BasePath),
+				CallbackURL:  callbackURL,
 				ReturnTo:     returnTo,
 				CSSContent:   template.CSS(inst.cssContent),
 				CSSHref:      inst.cssHref,

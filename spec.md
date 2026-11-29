@@ -233,7 +233,7 @@ type AuthorizeView struct {
 	Providers    []AuthorizeProvider
 }
 
-const authorizeMarkup = `{{if .CSSHref}}<link rel="stylesheet" href="{{.CSSHref}}">{{end}}{{if .CSSContent}}<style>{{.CSSContent}}</style>{{end}}<div class="caddy-auth">{{$hasGIS := false}}{{range .Providers}}{{if .IsGoogleGIS}}{{$hasGIS = true}}{{end}}{{end}}{{if $hasGIS}}<script src="https://accounts.google.com/gsi/client" async></script>{{range .Providers}}{{if .IsGoogleGIS}}<div id="g_id_onload" data-client_id="{{.ClientID}}" data-login_uri="{{$.CallbackURL}}" data-auto_prompt="false"></div><div class="g_id_signin" data-type="standard" data-ux_mode="popup"></div>{{end}}{{end}}{{end}}<div class="caddy-auth-providers">{{range .Providers}}{{if not .IsGoogleGIS}}<a class="caddy-auth-btn" href="{{$.BasePath}}/login?provider={{.Name}}&return_to={{$.ReturnTo}}">Continue with {{.Label}}</a>{{end}}{{end}}</div>{{if .EmailEnabled}}<form class="caddy-auth-magic" method="POST" action="{{.BasePath}}/magic/start"><input type="hidden" name="return_to" value="{{.ReturnTo}}"><input type="email" name="email" placeholder="you@example.com" required><button type="submit">Send magic link</button></form>{{end}}</div>`
+const authorizeMarkup = `{{if .CSSHref}}<link rel="stylesheet" href="{{.CSSHref}}">{{end}}{{if .CSSContent}}<style>{{.CSSContent}}</style>{{end}}<div class="caddy-auth">{{$hasGIS := false}}{{range .Providers}}{{if .IsGoogleGIS}}{{$hasGIS = true}}{{end}}{{end}}{{if $hasGIS}}<script src="https://accounts.google.com/gsi/client" async></script>{{range .Providers}}{{if .IsGoogleGIS}}<div id="g_id_onload" data-client_id="{{.ClientID}}" data-login_uri="{{.CallbackURL}}" data-auto_prompt="false"></div><div class="g_id_signin" data-type="standard" data-ux_mode="popup"></div>{{end}}{{end}}{{end}}<div class="caddy-auth-providers">{{range .Providers}}{{if not .IsGoogleGIS}}<a class="caddy-auth-btn" href="{{$.BasePath}}/login?provider={{.Name}}&return_to={{$.ReturnTo}}">Continue with {{.Label}}</a>{{end}}{{end}}</div>{{if .EmailEnabled}}<form class="caddy-auth-magic" method="POST" action="{{.BasePath}}/magic/start"><input type="hidden" name="return_to" value="{{.ReturnTo}}"><input type="email" name="email" placeholder="you@example.com" required><button type="submit">Send magic link</button></form>{{end}}</div>`
 
 var parsedAuthorizeTpl = template.Must(template.New("authorize").Parse(authorizeMarkup))
 
@@ -304,9 +304,7 @@ type ProviderConfig struct {
 
 type Authenticate struct {
 	BasePath       string              `json:"base_path,omitempty"`
-	CookieName     string              `json:"cookie_name,omitempty"`
 	CookieKey      string              `json:"cookie_key,omitempty"`
-	SessionTTL     caddy.Duration      `json:"session_ttl,omitempty"`
 	LoginCSS       string              `json:"login_css,omitempty"`
 	DeniedRedirect string              `json:"denied_redirect,omitempty"`
 	Providers      map[string]*ProviderConfig `json:"providers,omitempty"`
@@ -357,12 +355,6 @@ func (a *Authenticate) Provision(ctx caddy.Context) error {
 	}
 	a.BasePath = "/" + strings.Trim(a.BasePath, "/")
 
-	if a.CookieName == "" {
-		a.CookieName = "caddy_auth"
-	}
-	if a.SessionTTL == 0 {
-		a.SessionTTL = caddy.Duration(24 * time.Hour)
-	}
 	if a.DeniedRedirect == "" {
 		a.DeniedRedirect = "/"
 	}
@@ -490,25 +482,11 @@ func (a *Authenticate) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			a.BasePath = d.Val()
-		case "cookie_name":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			a.CookieName = d.Val()
 		case "cookie_key":
 			if !d.NextArg() {
 				return d.ArgErr()
 			}
 			a.CookieKey = d.Val()
-		case "session_ttl":
-			if !d.NextArg() {
-				return d.ArgErr()
-			}
-			dur, err := caddy.ParseDuration(d.Val())
-			if err != nil {
-				return d.Errf("invalid session_ttl: %v", err)
-			}
-			a.SessionTTL = caddy.Duration(dur)
 		case "login_css":
 			if !d.NextArg() {
 				return d.ArgErr()
@@ -718,37 +696,17 @@ func (a *Authenticate) ServeHTTP(w http.ResponseWriter, r *http.Request, next ca
 	case a.BasePath + "/magic/verify":
 		return a.handleMagicVerify(w, r, next)
 	case a.BasePath + "/logout":
-		http.SetCookie(w, &http.Cookie{
-			Name:     a.CookieName,
-			Value:    "",
-			Path:     "/",
-			MaxAge:   -1,
-			HttpOnly: true,
-			Secure:   true,
-			SameSite: http.SameSiteLaxMode,
-		})
 		if repl != nil {
 			repl.Set("http.vars.auth.approved", "false")
 			repl.Set("http.vars.auth.event", "logout")
 		}
-		http.Redirect(w, r, "/", http.StatusFound)
-		return nil
+		a.clearTmpCookie(w, r)
+		return next.ServeHTTP(w, r)
 	}
 
-	// Read existing session if present (wired to session cookie unseal helper).
-	sessionEmail, sessionProvider, sessionSubject, ok := a.readSessionCookie(r)
-	if !ok {
-		returnTo := SanitizeRelativeURL(r.URL.RequestURI())
-		loginURL := fmt.Sprintf("%s/login?return_to=%s", a.BasePath, url.QueryEscape(returnTo))
-		http.Redirect(w, r, loginURL, http.StatusFound)
-		return nil
-	}
-
-	if !a.claimsAllowed(sessionProvider, sessionEmail) {
-		return a.handleDenied(w, r, next, repl, "missing_claim")
-	}
-
-	return a.handleApproved(w, r, next, repl, sessionProvider, sessionSubject, sessionEmail, "")
+	// authenticate is only the handshake; everything else passes through.
+	// Cookie/session gating is cguard's job.
+	return next.ServeHTTP(w, r)
 }
 
 func (a *Authenticate) handleLogin(w http.ResponseWriter, r *http.Request) error {
@@ -854,17 +812,7 @@ func (a *Authenticate) handleMagicVerify(w http.ResponseWriter, r *http.Request,
 	}
 
 	subject := "mailto:" + payload.Email
-	a.writeSessionCookie(w, "email", subject, payload.Email)
-	if repl != nil {
-		repl.Set("http.vars.auth.approved", "true")
-		repl.Set("http.vars.auth.event", "login")
-		repl.Set("http.vars.auth.provider", "email")
-		repl.Set("http.vars.auth.subject", subject)
-		repl.Set("http.vars.auth.email", payload.Email)
-	}
-
-	http.Redirect(w, r, payload.ReturnTo, http.StatusFound)
-	return nil
+	return a.handleApproved(w, r, next, repl, "email", subject, payload.Email, "login")
 }
 
 func (a *Authenticate) handleApproved(
@@ -952,13 +900,25 @@ func (a *Authenticate) claimsAllowed(providerName, email string) bool {
 	return true
 }
 
-func (a *Authenticate) readSessionCookie(_ *http.Request) (email, provider, subject string, ok bool) {
-	return "", "", "", false
 }
 
-func (a *Authenticate) writeSessionCookie(_ http.ResponseWriter, _, _, _ string) {}
-
 ```
+
+authenticate is only the authentication handshake: it verifies a person's email
+via an external OIDC provider (or a magic link) and hands off. It does no
+session cookie, token, or session management and keeps no database. The OIDC
+token is used once in-flight to verify identity and is never stored. Cookie
+sealing/opening and session gating are owned by the cguard plugin
+(`crypto.IssueCookie` / `CheckCookie`); this plugin must not reimplement them
+and never calls `http.SetCookie` for a session cookie. The only cookie it writes
+is the short-lived OAuth state cookie. Non-handshake paths pass through to
+`next`. The relationship is a runtime handoff, not a Go dependency.
+
+Google GIS is a second handshake shape: the browser posts `id_token` and
+`g_csrf_token` to `/auth/callback?provider=<name>`. authenticate verifies the
+CSRF double-submit cookie and the ID token against the provider JWKS, then sets
+the same `http.vars.auth.*` and hands off. It does not exchange a code or write
+a session cookie for GIS.
 In Caddy v2, custom template functions are registered as modules under the `http.handlers.templates.functions.*` namespace implementing `templates.CustomFunctions` (`CustomTemplateFunctions() template.FuncMap`).
 
 To keep `{{authorize}}` tied to your `authenticate` configuration without duplicating settings in templates, you can register a lightweight shared registry or app helper that `Authenticate.Provision` populates and the template function reads per request.

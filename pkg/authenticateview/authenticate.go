@@ -15,6 +15,7 @@ type Provider struct {
 	Name        string
 	Label       string
 	ClientID    string
+	CallbackURL string
 	IsGoogleGIS bool
 }
 
@@ -29,7 +30,7 @@ type View struct {
 	Providers    []Provider
 }
 
-const authorizeMarkup = `{{if .CSSHref}}<link rel="stylesheet" href="{{.CSSHref}}">{{end}}{{if .CSSContent}}<style>{{.CSSContent}}</style>{{end}}<div class="caddy-auth">{{$hasGIS := false}}{{range .Providers}}{{if .IsGoogleGIS}}{{$hasGIS = true}}{{end}}{{end}}{{if $hasGIS}}<script src="https://accounts.google.com/gsi/client" async></script>{{range .Providers}}{{if .IsGoogleGIS}}<div id="g_id_onload" data-client_id="{{.ClientID}}" data-login_uri="{{$.CallbackURL}}" data-auto_prompt="false"></div><div class="g_id_signin" data-type="standard" data-ux_mode="popup"></div>{{end}}{{end}}{{end}}<div class="caddy-auth-providers">{{range .Providers}}{{if not .IsGoogleGIS}}<a class="caddy-auth-btn" href="{{$.BasePath}}/login?provider={{.Name}}&return_to={{$.ReturnTo}}">Continue with {{.Label}}</a>{{end}}{{end}}</div>{{if .EmailEnabled}}<form class="caddy-auth-magic" method="POST" action="{{.BasePath}}/magic/start"><input type="hidden" name="return_to" value="{{.ReturnTo}}"><input type="email" name="email" placeholder="you@example.com" required><button type="submit">Send magic link</button></form>{{end}}</div>`
+const authorizeMarkup = `{{if .CSSHref}}<link rel="stylesheet" href="{{.CSSHref}}">{{end}}{{if .CSSContent}}<style>{{.CSSContent}}</style>{{end}}<div class="caddy-auth">{{$hasGIS := false}}{{range .Providers}}{{if .IsGoogleGIS}}{{$hasGIS = true}}{{end}}{{end}}{{if $hasGIS}}<script src="https://accounts.google.com/gsi/client" async></script>{{range .Providers}}{{if .IsGoogleGIS}}<div id="g_id_onload" data-client_id="{{.ClientID}}" data-login_uri="{{.CallbackURL}}" data-auto_prompt="false"></div><div class="g_id_signin" data-type="standard" data-ux_mode="popup"></div>{{end}}{{end}}{{end}}<div class="caddy-auth-providers">{{range .Providers}}{{if not .IsGoogleGIS}}<a class="caddy-auth-btn" href="{{$.BasePath}}/login?provider={{.Name}}&return_to={{$.ReturnTo}}">Continue with {{.Label}}</a>{{end}}{{end}}</div>{{if .EmailEnabled}}<form class="caddy-auth-magic" method="POST" action="{{$.BasePath}}/magic/start"><input type="hidden" name="return_to" value="{{.ReturnTo}}"><input type="email" name="email" placeholder="you@example.com" required><button type="submit">Send magic link</button></form>{{end}}</div>`
 
 var parsedAuthorizeTpl = template.Must(template.New("authenticate").Parse(authorizeMarkup))
 

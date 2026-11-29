@@ -1,18 +1,19 @@
 package authenticate
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 )
 
 func testInstance() *Authenticate {
 	return &Authenticate{
-		BasePath:       "/auth",
-		CookieName:     "caddy_auth",
-		DeniedRedirect: "/",
-		Claims:         map[string][]string{},
-		Providers:      map[string]*ProviderConfig{},
+		BasePath:  "/auth",
+		Claims:    map[string][]string{},
+		Providers: map[string]*ProviderConfig{},
 	}
 }
 
@@ -42,19 +43,19 @@ func TestClaimsAllowedPerProvider(t *testing.T) {
 	}
 }
 
-func TestServeHTTPRedirectsWhenNoSession(t *testing.T) {
+func TestServeHTTPPassesThroughWithoutHandshake(t *testing.T) {
 	a := testInstance()
 	r := httptest.NewRequest(http.MethodGet, "/private", nil)
 	w := httptest.NewRecorder()
-	if err := a.ServeHTTP(w, r, nil); err != nil {
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		w.WriteHeader(http.StatusTeapot)
+		return nil
+	})
+	if err := a.ServeHTTP(w, r, next); err != nil {
 		t.Fatalf("serve: %v", err)
 	}
-	if w.Code != http.StatusFound {
-		t.Fatalf("code = %d, want 302", w.Code)
-	}
-	loc := w.Header().Get("Location")
-	if loc != "/auth/login?return_to=%2Fprivate" {
-		t.Errorf("location = %q", loc)
+	if w.Code != http.StatusTeapot {
+		t.Fatalf("code = %d, want pass-through to next", w.Code)
 	}
 }
 
@@ -65,5 +66,30 @@ func TestServeHTTPMagicStartDisabled(t *testing.T) {
 	err := a.ServeHTTP(w, r, nil)
 	if err == nil {
 		t.Fatal("expected error when email disabled")
+	}
+}
+
+func TestLogoutClearsStateAndFallsThrough(t *testing.T) {
+	a := testInstance()
+	r := httptest.NewRequest(http.MethodGet, "/auth/logout", nil)
+	w := httptest.NewRecorder()
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		fmt.Fprint(w, "next")
+		return nil
+	})
+	if err := a.ServeHTTP(w, r, next); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	if w.Code != http.StatusOK || w.Body.String() != "next" {
+		t.Fatalf("logout = %d %q, want fallthrough to next", w.Code, w.Body.String())
+	}
+	var cleared bool
+	for _, c := range w.Result().Cookies() {
+		if c.Name == a.AuthenticateCookie() && c.MaxAge < 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Error("logout should expire the OAuth state cookie")
 	}
 }

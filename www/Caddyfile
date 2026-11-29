@@ -1,4 +1,10 @@
+{
+	admin off
+	auto_https off
+}
+
 :80 {
-	root * /svr/www
+	root * /srv/www
+	templates
 	file_server
 }
